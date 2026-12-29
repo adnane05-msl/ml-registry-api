@@ -31,3 +31,9 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# Local credentials and validation evidence
+.env
+.env.*
+!.env.example
+evidence/

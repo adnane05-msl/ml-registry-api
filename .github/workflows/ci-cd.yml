@@ -1,0 +1,117 @@
+name: CI/CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3306/ml_registry_db
+      SPRING_DATASOURCE_USERNAME: ml_registry
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Start isolated MySQL and verify application
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MYSQL_ROOT_PASSWORD MYSQL_PASSWORD
+          MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)
+          MYSQL_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$MYSQL_ROOT_PASSWORD"
+          echo "::add-mask::$MYSQL_PASSWORD"
+          trap 'docker stop ci-mysql >/dev/null 2>&1 || true' EXIT
+          docker run --rm -d --name ci-mysql \
+            -p 127.0.0.1:3306:3306 \
+            -e MYSQL_ROOT_PASSWORD -e MYSQL_PASSWORD \
+            -e MYSQL_DATABASE=ml_registry_db -e MYSQL_USER=ml_registry mysql:8.0
+          for attempt in {1..90}; do
+            if docker exec ci-mysql sh -ec 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --protocol=tcp -h 127.0.0.1 -u ml_registry ml_registry_db -e "SELECT 1"' >/dev/null 2>&1; then
+              DB_PASSWORD="$MYSQL_PASSWORD" bash ./mvnw -B -ntp verify
+              exit
+            fi
+            sleep 2
+          done
+          echo "::error::MySQL did not pass its readiness check"
+          exit 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: application-jar
+          path: target/ml-registry-api-0.0.1-SNAPSHOT.jar
+          if-no-files-found: error
+  packaging:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: application-jar
+          path: target
+      - name: Build and publish SHA-tagged image
+        id: publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="$repository:$GITHUB_SHA"
+          docker build --pull --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker push "$image"
+          immutable=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          echo "image=$immutable" >> "$GITHUB_OUTPUT"
+  deployment:
+    needs: packaging
+    runs-on: [self-hosted, linux, x64, ml-registry-deploy]
+    environment: production
+    concurrency:
+      group: ml-registry-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Deploy published image
+        env:
+          API_IMAGE: ${{ needs.packaging.outputs.image }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          API_PORT: ${{ vars.API_PORT || '8080' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rmdir "$DOCKER_CONFIG" 2>/dev/null || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker compose -p ml-registry pull
+          docker compose -p ml-registry up -d --no-build --wait --wait-timeout 180
+          base="http://127.0.0.1:$API_PORT"
+          curl -fsS "$base/" | jq -e 'select(.status == "OK" and (.message | type == "string"))'
+          curl -fsS "$base/users?limit=1" | jq -e '.data | type == "array"'
+          echo "Deployed $API_IMAGE"
