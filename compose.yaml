@@ -1,0 +1,44 @@
+services:
+  db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Mot de passe administrateur requis}
+      MYSQL_DATABASE: ml_registry_db
+      MYSQL_USER: ml_registry
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Mot de passe applicatif requis}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --protocol=tcp -h 127.0.0.1 -u \"$$MYSQL_USER\" \"$$MYSQL_DATABASE\" -e 'SELECT 1' >/dev/null"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 30s
+    restart: unless-stopped
+  api:
+    image: ${API_IMAGE:-ml-registry-api:local}
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://db:3306/ml_registry_db
+      SPRING_DATASOURCE_USERNAME: ml_registry
+      DB_PASSWORD: ${DB_PASSWORD:?Mot de passe applicatif requis}
+      SPRING_JPA_SHOW_SQL: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [database]
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET /users?limit=1 HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3; read -r status <&3; [[ \"$$status\" == *' 200 '* ]]"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 30s
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    restart: unless-stopped
+networks:
+  database:
+volumes:
+  mysql_data:
