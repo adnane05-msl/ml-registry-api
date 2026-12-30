@@ -11,7 +11,7 @@ public class HomeController {
     @GetMapping("/")
     public Map<String, String> home() {
         return Map.of(
-                "message", "Bienvenue dans ML Registry API",
+                "message", "Bienvenue dans ML Registry API - déploiement continu",
                 "status", "OK"
         );
     }
